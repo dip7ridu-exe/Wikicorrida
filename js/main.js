@@ -1,10 +1,12 @@
 // ===== WikiCorrida — lógica principal =====
 import * as wiki from './wiki.js';
+import * as store from './storage.js';
 import { CATEGORIES, DIFFICULTY, pickTopics, randomFamous } from './topics.js';
 import { HostNet, ClientNet, cleanCode } from './net.js';
 
 const $ = id => document.getElementById(id);
 const COUNTDOWN_MS = 5000;
+const TIME_CHIPS = [1, 2, 3, 5, 7, 10, 15, 20, 30];
 
 // Estado local deste navegador
 const S = {
@@ -17,11 +19,20 @@ const S = {
   lastMsgAt: 0,
   lastFeedId: null,
   g: null,           // dados da minha rodada atual
+  view: newView(),   // o que aparece na área do artigo (jogar ou assistir)
+  scrollCache: {},   // última rolagem conhecida de cada jogador
+  watchers: new Map(),   // (anfitrião) quem está assistindo quem
+  lastScroll: new Map(), // (anfitrião) última rolagem de cada jogador
+  recorded: new Set(),   // partidas já salvas no histórico
   hostTimer: null,
   pingTimer: null,
   cdTimer: null,
   busyStart: false
 };
+
+function newView() {
+  return { mode: 'play', watchId: null, follow: true, peek: null, shownTitle: '', loading: null, failed: null, token: 0 };
+}
 
 // ---------------------------------------------------------------- utilitários
 const now = () => Date.now() + S.offset;
@@ -33,7 +44,23 @@ function esc(s) {
 function fmtTime(ms) {
   if (ms == null || ms < 0) ms = 0;
   const s = Math.floor(ms / 1000);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+
+function fmtMinutes(min) {
+  const total = Math.round(min * 60);
+  const m = Math.floor(total / 60), s = total % 60;
+  if (!m) return `${s} segundos`;
+  return s ? `${m} min ${s} s` : `${m} min`;
+}
+
+function fmtDate(ts) {
+  const d = new Date(ts);
+  return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit' }) + ' ' +
+    d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
 
 function toast(text, kind = '') {
@@ -86,6 +113,10 @@ function roomLink(code) {
   return location.origin + location.pathname + '?sala=' + code;
 }
 
+function timeText(st) {
+  return st.timeMode === 'free' ? '♾️ sem limite de tempo' : `⏱️ ${fmtMinutes(st.timeLimit)}`;
+}
+
 // ---------------------------------------------------------------- tela inicial
 function initHome() {
   $('in-name').value = localStorage.getItem('wr-name') || '';
@@ -114,6 +145,12 @@ function initHome() {
   $('in-name').addEventListener('keydown', e => {
     if (e.key === 'Enter') (cleanCode($('in-code').value) ? $('btn-join') : $('btn-create')).click();
   });
+  refreshHomeStats();
+}
+
+function refreshHomeStats() {
+  const st = store.computeStats();
+  $('home-stats').textContent = st.total || st.training ? `· ${st.wins}V / ${st.losses}D` : '';
 }
 
 function requireName() {
@@ -140,8 +177,16 @@ function setHomeBusy(busy, text = '', error = false) {
 
 // ================================================================ ANFITRIÃO
 function defaultSettings() {
-  const base = { lang: 'pt', difficulty: 'facil', topicMode: 'random', category: 'tudo', customStart: '', customTarget: '', maxPlayers: 10 };
-  try { return { ...base, ...JSON.parse(localStorage.getItem('wr-settings') || '{}') }; } catch { return base; }
+  const base = {
+    lang: 'pt', difficulty: 'facil', topicMode: 'random', category: 'tudo',
+    customStart: '', customTarget: '', maxPlayers: 10, timeMode: 'limit', timeLimit: null
+  };
+  let st;
+  try { st = { ...base, ...JSON.parse(localStorage.getItem('wr-settings') || '{}') }; } catch { st = base; }
+  if (!DIFFICULTY[st.difficulty]) st.difficulty = 'facil';
+  if (!(st.timeLimit > 0)) st.timeLimit = DIFFICULTY[st.difficulty].time / 60;
+  if (st.timeMode !== 'free') st.timeMode = 'limit';
+  return st;
 }
 
 function createRoom(name) {
@@ -176,6 +221,8 @@ function hostInitRoom(code, name) {
     start: null, target: null, startAt: 0, endsAt: 0,
     players: {}, order: [], feed: [], feedSeq: 0, results: null, error: ''
   };
+  S.watchers.clear();
+  S.lastScroll.clear();
   hostAddPlayer(S.myId, name);
   clearInterval(S.hostTimer);
   let ticks = 0;
@@ -195,7 +242,7 @@ function uniqueName(name) {
 function hostAddPlayer(id, name) {
   const R = S.hostRoom;
   R.players[id] = {
-    id, name: uniqueName(name), clicks: 0, path: [], current: '',
+    id, name: uniqueName(name), clicks: 0, path: [], times: [], current: '',
     status: R.status === 'playing' ? 'spectator' : 'lobby',
     finishedAt: null, wins: 0, lastSeen: Date.now()
   };
@@ -206,6 +253,12 @@ function pushFeed(text, kind = '') {
   const R = S.hostRoom;
   R.feed.push({ id: ++R.feedSeq, text, kind });
   if (R.feed.length > 25) R.feed.shift();
+}
+
+/** Entrega uma mensagem para um jogador (ou para mim mesmo, se eu for o anfitrião). */
+function hostDeliver(id, msg) {
+  if (id === S.myId) handleDirectMessage(msg);
+  else S.net.send(id, msg);
 }
 
 function hostHandle(id, msg) {
@@ -237,6 +290,23 @@ function hostHandle(id, msg) {
       broadcastState();
       return;
     }
+    case 'scroll': {
+      if (!p || R.status !== 'playing') return;
+      const data = { y: Math.max(0, Math.min(1, Number(msg.y) || 0)), title: String(msg.title || '').slice(0, 300) };
+      S.lastScroll.set(id, data);
+      for (const [watcher, target] of S.watchers) {
+        if (target === id && watcher !== id) hostDeliver(watcher, { type: 'scroll', id, ...data });
+      }
+      return;
+    }
+    case 'watch': {
+      if (!p) return;
+      const target = R.players[msg.target] ? msg.target : null;
+      S.watchers.set(id, target);
+      const last = target && S.lastScroll.get(target);
+      if (last) hostDeliver(id, { type: 'scroll', id: target, ...last });
+      return;
+    }
     case 'leave': {
       hostPlayerLeft(id);
       S.net.kick(id);
@@ -257,7 +327,9 @@ function hostNav(id, msg) {
 
   p.clicks++;
   p.path.push(title);
+  p.times.push(Math.max(0, now() - R.startAt));
   p.current = title;
+  S.lastScroll.set(id, { y: 0, title });
   if (wiki.sameTitle(title, R.target.title)) {
     p.status = 'finished';
     p.finishedAt = Math.max(0, now() - R.startAt);
@@ -275,6 +347,8 @@ function hostPlayerLeft(id) {
   pushFeed(`🚪 ${p.name} saiu da sala`);
   delete R.players[id];
   R.order = R.order.filter(x => x !== id);
+  S.watchers.delete(id);
+  S.lastScroll.delete(id);
   hostCheckEnd();
   broadcastState();
 }
@@ -313,6 +387,7 @@ function ranking(players) {
 function hostEndRound(reason) {
   const R = S.hostRoom;
   if (R.status !== 'playing') return;
+  const endedAt = Date.now();
   for (const p of Object.values(R.players)) {
     if (p.status === 'playing') p.status = reason === 'time' ? 'timeout' : 'unfinished';
   }
@@ -320,13 +395,20 @@ function hostEndRound(reason) {
   const winner = list.find(p => p.status === 'finished');
   if (winner) winner.wins++;
   R.results = {
-    reason, round: R.round, start: R.start.title, target: R.target.title,
+    reason, round: R.round, start: R.start.title, target: R.target.title, endedAt,
+    duration: Math.max(0, endedAt - R.startAt),
+    settings: {
+      difficulty: R.settings.difficulty, lang: R.settings.lang,
+      timeMode: R.settings.timeMode, timeLimit: R.settings.timeLimit
+    },
     winnerId: winner ? winner.id : null,
     ranking: list.map(p => ({
-      id: p.id, name: p.name, clicks: p.clicks, time: p.finishedAt, status: p.status, path: p.path.slice()
+      id: p.id, name: p.name, clicks: p.clicks, time: p.finishedAt, status: p.status,
+      path: p.path.slice(), times: p.times.slice()
     }))
   };
   R.status = 'results';
+  S.watchers.clear();
   pushFeed(winner ? `🏆 ${winner.name} venceu a rodada ${R.round}!` : `⏱️ Rodada ${R.round} terminou sem vencedor`, 'good');
   broadcastState();
 }
@@ -342,15 +424,16 @@ async function hostStartRound() {
   try {
     const { start, target } = await pickTopics(R.settings);
     const info = await wiki.summary(R.settings.lang, target);
-    const diff = DIFFICULTY[R.settings.difficulty];
     R.round++;
     R.start = { title: start };
     R.target = { title: target, ...info };
     R.startAt = now() + COUNTDOWN_MS;
-    R.endsAt = R.startAt + diff.time * 1000;
+    R.endsAt = R.settings.timeMode === 'free' ? 0 : R.startAt + Math.round(R.settings.timeLimit * 60000);
     R.results = null;
+    S.watchers.clear();
+    S.lastScroll.clear();
     for (const p of Object.values(R.players)) {
-      Object.assign(p, { status: 'playing', clicks: 0, path: [start], current: start, finishedAt: null });
+      Object.assign(p, { status: 'playing', clicks: 0, path: [start], times: [0], current: start, finishedAt: null });
     }
     R.status = 'playing';
     pushFeed(`🚦 Rodada ${R.round}: ${start} ➜ ${target}`);
@@ -374,15 +457,21 @@ function hostUpdateSetting(key, value) {
       value = count;
     }
   }
+  if (key === 'timeLimit') {
+    value = Math.round(Number(value) * 2) / 2;
+    if (!(value >= 0.5)) value = 0.5;
+    if (value > 180) value = 180;
+  }
   R.settings[key] = value;
+  // ao trocar a dificuldade, o tempo volta para o sugerido dela
+  if (key === 'difficulty') R.settings.timeLimit = DIFFICULTY[value].time / 60;
   R.error = '';
   localStorage.setItem('wr-settings', JSON.stringify(R.settings));
   broadcastState();
 }
 
 function publicRoom() {
-  const R = S.hostRoom;
-  const copy = JSON.parse(JSON.stringify(R));
+  const copy = JSON.parse(JSON.stringify(S.hostRoom));
   for (const p of Object.values(copy.players)) delete p.lastSeen;
   return copy;
 }
@@ -423,6 +512,8 @@ function joinRoom(name, code) {
         onState(msg);
       } else if (msg.type === 'error') {
         roomClosed(msg.text || 'A sala foi encerrada.');
+      } else {
+        handleDirectMessage(msg);
       }
     },
     onClose: () => { if (S.role) roomClosed('A conexão com a sala caiu (o anfitrião saiu ou a internet falhou).'); },
@@ -435,15 +526,25 @@ function joinRoom(name, code) {
   net.connect(code);
 }
 
+/** Mensagens que vão só para mim (ex.: rolagem de quem estou assistindo). */
+function handleDirectMessage(msg) {
+  if (msg.type === 'scroll') onWatchScroll(msg);
+}
+
 // ================================================================ SAÍDA
 function resetSession() {
   clearInterval(S.hostTimer);
   clearInterval(S.pingTimer);
   clearInterval(S.cdTimer);
   if (S.net) S.net.destroy();
-  Object.assign(S, { role: null, myId: null, net: null, room: null, hostRoom: null, g: null, offset: 0, lastFeedId: null, busyStart: false });
+  Object.assign(S, {
+    role: null, myId: null, net: null, room: null, hostRoom: null, g: null, offset: 0,
+    lastFeedId: null, busyStart: false, view: newView(), scrollCache: {}
+  });
+  S.watchers.clear();
+  S.lastScroll.clear();
   document.body.classList.remove('is-host');
-  ['overlay-countdown', 'overlay-win', 'overlay-prep', 'overlay-goal'].forEach(id => overlay(id, false));
+  ['overlay-countdown', 'overlay-win', 'overlay-prep', 'overlay-goal', 'overlay-path'].forEach(id => overlay(id, false));
   $('side').classList.remove('open');
 }
 
@@ -453,6 +554,7 @@ function roomClosed(text) {
   history.replaceState(null, '', location.pathname);
   showScreen('home');
   setHomeBusy(false);
+  refreshHomeStats();
   alertBox('Sala encerrada', text);
 }
 
@@ -470,6 +572,7 @@ function leaveRoom() {
   history.replaceState(null, '', location.pathname);
   showScreen('home');
   setHomeBusy(false);
+  refreshHomeStats();
 }
 
 // ================================================================ RENDERIZAÇÃO
@@ -499,6 +602,7 @@ function render(prev) {
     renderGame(prev);
   } else if (R.status === 'results') {
     endLocalRound();
+    recordHistory();
     showScreen('results');
     renderResults();
   }
@@ -526,6 +630,21 @@ function initLobbyControls() {
     const b = e.target.closest('button[data-mode]');
     if (b) hostUpdateSetting('topicMode', b.dataset.mode);
   });
+
+  // tempo
+  $('time-mode').addEventListener('click', e => {
+    const b = e.target.closest('button[data-tm]');
+    if (b) hostUpdateSetting('timeMode', b.dataset.tm);
+  });
+  $('time-chips').innerHTML = TIME_CHIPS.map(m => `<button data-min="${m}">${m} min</button>`).join('');
+  $('time-chips').addEventListener('click', e => {
+    const b = e.target.closest('button[data-min]');
+    if (b) hostUpdateSetting('timeLimit', Number(b.dataset.min));
+  });
+  $('in-time').addEventListener('change', e => {
+    if (e.target.value !== '') hostUpdateSetting('timeLimit', Number(e.target.value));
+  });
+
   $('sel-category').innerHTML = Object.entries(CATEGORIES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
   $('sel-category').onchange = e => hostUpdateSetting('category', e.target.value);
   $('sel-lang').onchange = e => hostUpdateSetting('lang', e.target.value);
@@ -608,6 +727,23 @@ function renderLobby() {
   });
   $('mode-random').classList.toggle('hidden', st.topicMode !== 'random');
   $('mode-custom').classList.toggle('hidden', st.topicMode !== 'custom');
+
+  // tempo
+  document.querySelectorAll('#time-mode button').forEach(b => {
+    b.classList.toggle('on', b.dataset.tm === st.timeMode);
+    b.disabled = !host;
+  });
+  $('time-limit-box').classList.toggle('hidden', st.timeMode === 'free');
+  document.querySelectorAll('#time-chips button').forEach(b => {
+    b.classList.toggle('on', Number(b.dataset.min) === st.timeLimit);
+    b.disabled = !host;
+  });
+  setValue($('in-time'), st.timeLimit);
+  $('in-time').disabled = !host;
+  $('time-desc').textContent = st.timeMode === 'free'
+    ? 'Sem limite: o cronômetro continua contando o tempo de cada um, mas a rodada só acaba quando todos chegarem/desistirem ou o anfitrião encerrar.'
+    : `Cada rodada dura ${fmtMinutes(st.timeLimit)}.`;
+
   for (const [id, v] of [['sel-category', st.category], ['sel-lang', st.lang], ['sel-max', st.maxPlayers], ['in-start', st.customStart], ['in-target', st.customTarget]]) {
     const el = $(id);
     setValue(el, v ?? '');
@@ -628,24 +764,31 @@ function canPlay() {
     now() >= R.startAt && (!R.endsAt || now() < R.endsAt));
 }
 
+function iAmDone() {
+  const g = S.g, me = myPlayer();
+  return !!(g && (g.spectator || g.done || !me || me.status !== 'playing'));
+}
+
 function startLocalRound() {
   const R = S.room;
   const me = myPlayer();
   clearInterval(S.cdTimer);
   overlay('overlay-win', false);
+  overlay('overlay-path', false);
   S.g = {
     round: R.round, stack: [R.start.title], path: [R.start.title], current: R.start.title,
     clicks: 0, loading: false, done: false, spectator: !me || me.status === 'spectator', winShown: false
   };
+  S.view = newView();
+  S.scrollCache = {};
   $('article').replaceChildren();
   $('article-title').textContent = '';
   $('side').classList.remove('open');
-  $('spectate-box').classList.toggle('hidden', !S.g.spectator);
 
   if (S.g.spectator) {
-    $('spectate-box').innerHTML = `<h2>👀 Partida em andamento</h2>
-      <p>Você entrou no meio da rodada. Acompanhe o placar — na próxima partida você joga!</p>
-      <p><b>${esc(R.start.title)}</b> ➜ <b>${esc(R.target.title)}</b></p>`;
+    toast('Partida em andamento — você joga na próxima. Assistindo…');
+    const target = autoWatchTarget();
+    if (target) enterWatch(target, { silent: true });
     return;
   }
 
@@ -656,7 +799,7 @@ function startLocalRound() {
     $('cd-target').textContent = R.target.title;
     $('cd-target-info').innerHTML = targetInfoHtml(R.target);
     const d = DIFFICULTY[R.settings.difficulty];
-    $('cd-rules').textContent = `${d.emoji} ${d.label} · ${Math.round(d.time / 60)} min · ` +
+    $('cd-rules').textContent = `${d.emoji} ${d.label} · ${timeText(R.settings)} · ` +
       (d.back ? 'voltar é permitido (conta como clique)' : 'sem voltar');
     overlay('overlay-countdown', true);
     const tick = () => {
@@ -676,11 +819,10 @@ function startLocalRound() {
 function endLocalRound() {
   if (!S.g) return;
   clearInterval(S.cdTimer);
-  overlay('overlay-countdown', false);
-  overlay('overlay-win', false);
-  overlay('overlay-goal', false);
+  ['overlay-countdown', 'overlay-win', 'overlay-goal', 'overlay-path'].forEach(id => overlay(id, false));
   $('side').classList.remove('open');
   S.g = null;
+  S.view = newView();
 }
 
 function targetInfoHtml(t) {
@@ -699,7 +841,7 @@ async function navigate(title, opts = {}) {
   try {
     const art = await wiki.fetchArticle(R.settings.lang, title);
     if (S.g !== g) return; // a rodada mudou enquanto carregava
-    renderArticle(art);
+    if (S.view.mode === 'play') renderArticle(art);
     if (!opts.initial) {
       g.clicks++;
       g.path.push(art.title);
@@ -707,6 +849,7 @@ async function navigate(title, opts = {}) {
       if (opts.back) g.stack.pop();
       else g.stack.push(art.title);
       if (wiki.sameTitle(art.title, S.room.target.title)) g.done = true;
+      lastSentScroll = -1;
       sendAction({ type: 'nav', title: art.title, back: !!opts.back });
       if (g.done) showWin();
     }
@@ -735,7 +878,8 @@ function setLoading(on) {
 function renderArticle(art) {
   $('article-title').textContent = art.title;
   $('article').replaceChildren(wiki.buildArticleElement(art.html));
-  document.querySelector('.article-wrap').scrollTop = 0;
+  $('article-wrap').scrollTop = 0;
+  S.view.shownTitle = art.title;
 }
 
 function showWin() {
@@ -743,9 +887,140 @@ function showWin() {
   if (!g || g.winShown) return;
   g.winShown = true;
   $('win-text').innerHTML = `Você chegou em <b>${esc(R.target.title)}</b> com <b>${g.clicks} clique${g.clicks === 1 ? '' : 's'}</b> em ${fmtTime(now() - R.startAt)}.`;
+  const someoneLeft = Object.values(R.players).some(p => p.id !== S.myId && p.status === 'playing');
+  $('btn-win-watch').classList.toggle('hidden', !someoneLeft);
   overlay('overlay-win', true);
 }
 
+// ---------------------------------------------------------------- assistir outros jogadores
+function autoWatchTarget() {
+  const R = S.room;
+  const playing = Object.values(R.players)
+    .filter(p => p.id !== S.myId && p.status === 'playing')
+    .sort((a, b) => b.clicks - a.clicks);
+  if (playing.length) return playing[0].id;
+  const me = myPlayer();
+  if (me && me.status !== 'spectator') return me.id;
+  const any = Object.values(R.players).find(p => p.status !== 'spectator');
+  return any ? any.id : null;
+}
+
+function enterWatch(id, { peek = null, silent = false } = {}) {
+  const R = S.room;
+  if (!R || !R.players[id] || !iAmDone()) return;
+  const changed = S.view.mode !== 'watch' || S.view.watchId !== id;
+  S.view.mode = 'watch';
+  S.view.watchId = id;
+  S.view.follow = peek == null;
+  S.view.peek = peek;
+  if (changed) {
+    S.view.shownTitle = id === S.myId ? S.view.shownTitle : '';
+    sendAction({ type: 'watch', target: id });
+    if (!silent && id !== S.myId) toast(`👀 Assistindo ${R.players[id].name}`);
+  }
+  $('side').classList.remove('open');
+  renderGame();
+}
+
+function syncWatch() {
+  const R = S.room, v = S.view;
+  if (v.mode !== 'watch') return;
+  const p = R.players[v.watchId];
+  if (!p) {
+    const next = autoWatchTarget();
+    if (next && next !== v.watchId) enterWatch(next, { silent: true });
+    return;
+  }
+  const want = v.follow ? (p.current || p.path[p.path.length - 1]) : v.peek;
+  if (!want || wiki.sameTitle(want, v.shownTitle) || wiki.sameTitle(want, v.loading) || wiki.sameTitle(want, v.failed)) return;
+  loadWatchArticle(want);
+}
+
+async function loadWatchArticle(title) {
+  const v = S.view;
+  const token = ++v.token;
+  v.loading = title;
+  setLoading(true);
+  try {
+    const art = await wiki.fetchArticle(S.room.settings.lang, title);
+    if (token !== S.view.token || S.view.mode !== 'watch') return;
+    renderArticle(art);
+    v.failed = null;
+    const sc = S.scrollCache[v.watchId];
+    if (v.follow && sc && wiki.sameTitle(sc.title, art.title)) applyScroll(sc.y, false);
+  } catch {
+    if (token === S.view.token) {
+      v.failed = title;
+      toast('Não consegui abrir o artigo desse jogador.', 'bad');
+    }
+  } finally {
+    if (token === S.view.token) {
+      v.loading = null;
+      setLoading(false);
+      renderGame();
+    }
+  }
+}
+
+function onWatchScroll(msg) {
+  S.scrollCache[msg.id] = { y: msg.y, title: msg.title };
+  const v = S.view;
+  if (v.mode === 'watch' && v.follow && v.watchId === msg.id && wiki.sameTitle(msg.title, v.shownTitle)) {
+    applyScroll(msg.y, true);
+  }
+}
+
+function applyScroll(y, smooth) {
+  const wrap = $('article-wrap');
+  const top = y * Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+  wrap.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+// envio da minha rolagem (para quem estiver me assistindo)
+let lastSentScroll = -1;
+let scrollTimer = null;
+function onMyScroll() {
+  if (scrollTimer) return;
+  scrollTimer = setTimeout(() => {
+    scrollTimer = null;
+    if (S.view.mode !== 'play' || !canPlay()) return;
+    const wrap = $('article-wrap');
+    const max = wrap.scrollHeight - wrap.clientHeight;
+    const y = max > 0 ? Math.round((wrap.scrollTop / max) * 1000) / 1000 : 0;
+    if (Math.abs(y - lastSentScroll) < 0.004) return;
+    lastSentScroll = y;
+    sendAction({ type: 'scroll', y, title: S.g.current });
+  }, 400);
+}
+
+function watchedPlayer() {
+  return S.view.mode === 'watch' && S.room ? S.room.players[S.view.watchId] : null;
+}
+
+function renderWatchBar() {
+  const p = watchedPlayer();
+  const bar = $('watch-bar');
+  if (!p) { bar.classList.add('hidden'); return; }
+  const self = p.id === S.myId;
+  const v = S.view;
+  let status = STATUS_TXT[p.status] || '';
+  if (p.status === 'finished') status = `✅ chegou em ${fmtTime(p.finishedAt)}`;
+  const live = v.follow
+    ? `<span class="live-dot">${p.status === 'playing' ? '🔴 Ao vivo' : '📍 Último artigo'}</span>`
+    : `<button class="btn btn-ghost small" id="btn-follow">${p.status === 'playing' ? '🔴 Voltar ao vivo' : '⏭ Ir para o fim'}</button>`;
+  bar.innerHTML = `
+    ${avatar(p)}
+    <div class="wb-text">
+      <b>${self ? '📜 Revendo o seu caminho' : '👀 Assistindo ' + esc(p.name)}</b>
+      <span>${p.clicks} clique${p.clicks === 1 ? '' : 's'} · ${status}</span>
+    </div>
+    ${live}`;
+  bar.classList.remove('hidden');
+  const f = $('btn-follow');
+  if (f) f.onclick = () => { S.view.follow = true; S.view.peek = null; renderGame(); };
+}
+
+// ---------------------------------------------------------------- partida (tela)
 const STATUS_TXT = {
   playing: 'jogando…', finished: 'chegou', gaveup: '🏳️ desistiu', spectator: '👀 assistindo',
   timeout: '⏱️ tempo esgotado', unfinished: 'não terminou', lobby: ''
@@ -756,20 +1031,34 @@ function renderGame(prev) {
   if (!R || R.status !== 'playing' || !g) return;
   const me = myPlayer();
   const diff = DIFFICULTY[R.settings.difficulty];
-  const iAmDone = g.spectator || g.done || (me && me.status !== 'playing');
+  const done = iAmDone();
+  const watching = S.view.mode === 'watch';
+
+  syncWatch();
+  renderWatchBar();
 
   $('goal-title').textContent = R.target.title;
   $('my-clicks').textContent = g.spectator ? '–' : g.clicks;
-  $('btn-back').classList.toggle('hidden', !diff.back || g.spectator);
+  $('btn-back').classList.toggle('hidden', !diff.back || done);
   $('btn-back').disabled = !canPlay() || g.stack.length < 2;
+  $('btn-giveup').classList.toggle('hidden', done);
   $('btn-giveup').disabled = !canPlay();
-  $('btn-giveup').classList.toggle('hidden', g.spectator);
+  $('btn-path').classList.toggle('hidden', g.spectator && !watching);
   $('btn-end-round').classList.toggle('hidden', !isHost());
+  $('watch-hint').classList.toggle('hidden', !done);
 
-  $('path-bar').innerHTML = g.spectator ? '' : g.path.map((t, i) =>
-    `${i ? '<span class="arrow">›</span>' : ''}<span class="step${i === g.path.length - 1 ? ' last' : ''}">${esc(t)}</span>`).join('');
-  const pb = $('path-bar');
-  pb.scrollLeft = pb.scrollWidth;
+  // barra de caminho: o meu, ou o de quem estou assistindo
+  const shown = watchedPlayer() || (me && me.status !== 'spectator' ? { ...me, path: g.path } : null);
+  const path = shown ? shown.path || [] : [];
+  let activeIdx = path.length - 1;
+  if (watching && !S.view.follow && S.view.peek) {
+    for (let i = path.length - 1; i >= 0; i--) if (wiki.sameTitle(path[i], S.view.peek)) { activeIdx = i; break; }
+  }
+  $('path-bar').classList.toggle('clickable', done);
+  $('path-bar').innerHTML = path.map((t, i) =>
+    `${i ? '<span class="arrow">›</span>' : ''}<span class="step${i === activeIdx ? ' last' : ''}" data-i="${i}">${i}. ${esc(t)}</span>`).join('');
+  const active = $('path-bar').querySelector('.step.last');
+  if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
   // placar ao vivo
   const players = Object.values(R.players).filter(p => p.status !== 'lobby');
@@ -780,16 +1069,19 @@ function renderGame(prev) {
     return a.clicks - b.clicks;
   });
   let place = 0;
+  $('live-players').classList.toggle('clickable', done);
   $('live-players').innerHTML = live.map(p => {
     const mine = p.id === S.myId;
     const prevP = prev && prev.players && prev.players[p.id];
     const bumped = !!(prevP && prev.round === R.round && prevP.clicks < p.clicks);
     let status = STATUS_TXT[p.status] || '';
     if (p.status === 'finished') status = `<b>✅ ${++place}º · chegou em ${fmtTime(p.finishedAt)}</b>`;
-    else if (p.status === 'playing' && (iAmDone || mine) && p.current) status = `📍 ${esc(p.current)}`;
-    return `<li class="${p.status}${mine ? ' me' : ''}">
+    else if (p.status === 'playing' && (done || mine) && p.current) status = `📍 ${esc(p.current)}`;
+    const isWatched = watching && S.view.watchId === p.id;
+    const canWatch = done && p.status !== 'spectator';
+    return `<li class="${p.status}${mine ? ' me' : ''}${isWatched ? ' watching' : ''}" ${canWatch ? `data-id="${esc(p.id)}"` : ''}>
       ${avatar(p)}
-      <span class="p-name">${esc(p.name)}${mine ? ' (você)' : ''}</span>
+      <span class="p-name">${esc(p.name)}${mine ? ' (você)' : ''}${isWatched ? ' 👀' : ''}</span>
       <span class="clicks${bumped ? ' bump' : ''}">${p.status === 'spectator' ? '–' : p.clicks}<small>cliques</small></span>
       <span class="status">${status}</span>
     </li>`;
@@ -804,10 +1096,56 @@ function renderGame(prev) {
 function updateTimer() {
   const R = S.room;
   if (!R || R.status !== 'playing') return;
+  if (!R.endsAt) {
+    $('timer-label').textContent = 'Tempo ♾️';
+    $('timer').textContent = fmtTime(Math.max(0, now() - R.startAt));
+    $('timer').classList.remove('warn');
+    return;
+  }
+  $('timer-label').textContent = 'Restante';
   const total = R.endsAt - R.startAt;
   const left = now() < R.startAt ? total : R.endsAt - now();
   $('timer').textContent = fmtTime(left);
   $('timer').classList.toggle('warn', left < 30000);
+}
+
+// ---------------------------------------------------------------- caminho (modal)
+function openPathModal() {
+  const R = S.room, g = S.g;
+  if (!R || !g) return;
+  const watched = watchedPlayer();
+  const me = myPlayer();
+  const p = watched || me;
+  if (!p) return;
+  const self = p.id === S.myId;
+  const path = self && !watched ? g.path : p.path || [];
+  const times = p.times || [];
+  $('path-modal-title').textContent = self ? '📜 Seu caminho' : `📜 Caminho de ${p.name}`;
+  $('path-modal-sub').textContent = `${R.start.title} ➜ ${R.target.title} · ${Math.max(0, path.length - 1)} clique${path.length === 2 ? '' : 's'}` +
+    (iAmDone() ? ' · toque num passo para ver o artigo' : '');
+  $('path-modal-list').innerHTML = path.map((t, i) => {
+    const at = times[i];
+    const delta = i && times[i] != null && times[i - 1] != null ? times[i] - times[i - 1] : null;
+    const isTarget = wiki.sameTitle(t, R.target.title);
+    return `<li data-i="${i}" class="${isTarget ? 'is-goal' : ''}">
+      <span class="n">${i === 0 ? '🚩' : i}</span>
+      <span class="t">${esc(t)}${isTarget ? ' 🎯' : ''}</span>
+      <span class="tm">${at != null ? fmtTime(at) : ''}${delta != null ? `<small>+${fmtTime(delta)}</small>` : ''}</span>
+    </li>`;
+  }).join('');
+  $('path-modal-list').dataset.player = p.id;
+  $('path-modal-list').classList.toggle('clickable', iAmDone());
+  overlay('overlay-path', true);
+}
+
+function peekStep(playerId, index) {
+  const R = S.room;
+  const p = R && R.players[playerId];
+  if (!p || !iAmDone()) return;
+  const path = p.path || [];
+  const title = path[index];
+  if (!title) return;
+  enterWatch(playerId, { peek: index === path.length - 1 ? null : title });
 }
 
 function initGameControls() {
@@ -818,6 +1156,7 @@ function initGameControls() {
     if (a.dataset.wiki) {
       const g = S.g;
       if (!g) return;
+      if (S.view.mode === 'watch') { toast('Você está assistindo — os links ficam desativados.'); return; }
       if (g.done) { toast('Você já chegou! 🎉'); return; }
       if (S.room && now() < S.room.startAt) return;
       if (!canPlay()) return;
@@ -829,6 +1168,7 @@ function initGameControls() {
       if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   });
+  $('article-wrap').addEventListener('scroll', onMyScroll, { passive: true });
 
   $('btn-back').onclick = () => {
     const g = S.g;
@@ -841,7 +1181,9 @@ function initGameControls() {
     if (!confirm('Desistir desta rodada?')) return;
     S.g.done = true;
     sendAction({ type: 'giveup' });
-    renderGame();
+    const target = autoWatchTarget();
+    if (target) enterWatch(target);
+    else renderGame();
   };
   $('btn-end-round').onclick = () => {
     if (isHost() && confirm('Encerrar a rodada agora para todos?')) hostEndRound('host');
@@ -855,6 +1197,44 @@ function initGameControls() {
   };
   $('btn-players').onclick = () => $('side').classList.add('open');
   $('btn-close-side').onclick = () => $('side').classList.remove('open');
+  $('btn-path').onclick = openPathModal;
+
+  // tocar num jogador do placar = assistir a tela dele
+  $('live-players').addEventListener('click', e => {
+    const li = e.target.closest('li[data-id]');
+    if (li) enterWatch(li.dataset.id);
+  });
+  // tocar num passo do caminho = ver aquele artigo
+  $('path-bar').addEventListener('click', e => {
+    const step = e.target.closest('.step[data-i]');
+    if (!step || !iAmDone()) return;
+    const pid = S.view.mode === 'watch' ? S.view.watchId : S.myId;
+    peekStep(pid, Number(step.dataset.i));
+  });
+  $('path-modal-list').addEventListener('click', e => {
+    const li = e.target.closest('li[data-i]');
+    if (!li || !iAmDone()) return;
+    overlay('overlay-path', false);
+    peekStep($('path-modal-list').dataset.player, Number(li.dataset.i));
+  });
+  $('btn-win-watch').onclick = () => {
+    overlay('overlay-win', false);
+    const target = autoWatchTarget();
+    if (target) enterWatch(target);
+  };
+
+  // modo escuro da Wikipédia
+  const applyDark = on => {
+    document.body.classList.toggle('wiki-dark', on);
+    $('btn-dark').textContent = on ? '☀️' : '🌙';
+    $('btn-dark').title = on ? 'Modo claro' : 'Modo escuro';
+  };
+  applyDark(localStorage.getItem('wr-dark') === '1');
+  $('btn-dark').onclick = () => {
+    const on = !document.body.classList.contains('wiki-dark');
+    localStorage.setItem('wr-dark', on ? '1' : '0');
+    applyDark(on);
+  };
 
   setInterval(updateTimer, 250);
 }
@@ -885,16 +1265,22 @@ function renderResults() {
   $('res-list').innerHTML = list.map(p => {
     const done = p.status === 'finished';
     const wins = R.players[p.id] ? R.players[p.id].wins : 0;
-    return `<div class="res-item">
+    return `<div class="res-item${p.id === S.myId ? ' me' : ''}">
       <div class="top">
         <span class="pos">${done ? ++pos + 'º' : '–'}</span>
         ${avatar(p)}
         <span class="p-name">${esc(p.name)}${p.id === S.myId ? ' (você)' : ''} ${wins ? `<span class="p-wins">🏆 ${wins}</span>` : ''}</span>
         <span class="score">${p.clicks} cliques<small>${done ? fmtTime(p.time) : STATUS_TXT[p.status] || ''}</small></span>
       </div>
-      <div class="route">${p.path.map(t => `<span>${esc(t)}</span>`).join(' › ')}</div>
+      ${pathChipsHtml(p.path, p.times)}
     </div>`;
   }).join('');
+}
+
+function pathChipsHtml(path = [], times = []) {
+  return `<div class="route">${path.map((t, i) =>
+    `<span title="${times[i] != null ? fmtTime(times[i]) : ''}">${esc(t)}${i && times[i] != null ? ` <small>${fmtTime(times[i])}</small>` : ''}</span>`
+  ).join(' › ')}</div>`;
 }
 
 function initResultsControls() {
@@ -908,12 +1294,123 @@ function initResultsControls() {
   $('btn-leave-results').onclick = leaveRoom;
 }
 
+// ---------------------------------------------------------------- histórico
+function recordHistory() {
+  const R = S.room, res = R && R.results;
+  if (!res || !res.endedAt) return;
+  const id = `${R.code}-${res.round}-${res.endedAt}-${S.myId}`;
+  if (S.recorded.has(id)) return;
+  S.recorded.add(id);
+  const me = res.ranking.find(p => p.id === S.myId);
+  if (!me) return; // entrou no meio e só assistiu
+  const finished = res.ranking.filter(p => p.status === 'finished');
+  const winner = res.ranking.find(p => p.id === res.winnerId);
+  store.addMatch({
+    id,
+    date: Date.now(),
+    room: R.code,
+    round: res.round,
+    start: res.start,
+    target: res.target,
+    settings: res.settings || {},
+    players: res.ranking.length,
+    solo: res.ranking.length === 1,
+    won: res.winnerId === S.myId,
+    status: me.status,
+    clicks: me.clicks,
+    time: me.time,
+    position: me.status === 'finished' ? finished.findIndex(p => p.id === S.myId) + 1 : null,
+    path: me.path,
+    times: me.times || [],
+    myName: me.name,
+    winnerName: winner ? winner.name : null,
+    ranking: res.ranking.map(p => ({ name: p.name, clicks: p.clicks, time: p.time, status: p.status, me: p.id === S.myId }))
+  });
+  refreshHomeStats();
+}
+
+let histFilter = 'all';
+
+function openHistory() {
+  renderHistory();
+  overlay('overlay-history', true);
+}
+
+function renderHistory() {
+  const all = store.listMatches();
+  const st = store.computeStats(all);
+  const card = (value, label, cls = '') => `<div class="stat-card ${cls}"><b>${value}</b><span>${label}</span></div>`;
+  $('hist-stats').innerHTML = [
+    card(st.total, 'Partidas'),
+    card(st.wins, 'Vitórias', 'good'),
+    card(st.losses, 'Derrotas', 'bad'),
+    card(st.total ? st.winRate + '%' : '–', 'Aproveitamento'),
+    card(st.bestClicks ?? '–', 'Menos cliques'),
+    card(st.avgClicks ?? '–', 'Média de cliques'),
+    card(st.fastest != null ? fmtTime(st.fastest) : '–', 'Mais rápido'),
+    card(`${st.streak} / ${st.bestStreak}`, 'Sequência (atual / melhor)'),
+    card(st.training, 'Treinos sozinho'),
+    card(st.gaveUp, 'Desistências')
+  ].join('');
+
+  document.querySelectorAll('#hist-filter button').forEach(b => b.classList.toggle('on', b.dataset.f === histFilter));
+  const list = histFilter === 'all' ? all : all.filter(m => store.outcome(m) === histFilter);
+  if (!list.length) {
+    $('hist-list').innerHTML = `<p class="hint center">${all.length ? 'Nenhuma partida nesse filtro.' : 'Você ainda não jogou nenhuma partida. Bora criar uma sala! 🏁'}</p>`;
+    $('btn-hist-clear').classList.toggle('hidden', !all.length);
+    return;
+  }
+  $('btn-hist-clear').classList.remove('hidden');
+  const badge = { win: '🏆 Vitória', loss: '❌ Derrota', training: '🎯 Treino' };
+  const statusTxt = { finished: 'chegou', gaveup: 'desistiu', timeout: 'tempo esgotado', unfinished: 'não terminou' };
+  $('hist-list').innerHTML = list.map(m => {
+    const out = store.outcome(m);
+    const diff = DIFFICULTY[m.settings && m.settings.difficulty];
+    const tm = m.settings && m.settings.timeMode === 'free' ? '♾️' : m.settings && m.settings.timeLimit ? fmtMinutes(m.settings.timeLimit) : '';
+    const cl = `${m.clicks} clique${m.clicks === 1 ? '' : 's'}`;
+    const result = m.status === 'finished'
+      ? `${cl} · ${fmtTime(m.time)}${m.position && !m.solo ? ` · ${m.position}º de ${m.players}` : ''}`
+      : `${cl} · ${statusTxt[m.status] || m.status}`;
+    return `<details class="hist-item ${out}">
+      <summary>
+        <span class="hbadge">${badge[out]}</span>
+        <span class="hroute"><b>${esc(m.start)}</b> ➜ <b>${esc(m.target)}</b></span>
+        <span class="hres">${result}</span>
+        <span class="hmeta">${fmtDate(m.date)} · ${diff ? diff.emoji + ' ' + diff.label : ''} ${tm ? '· ' + tm : ''} · ${m.solo ? 'sozinho' : m.players + ' jogadores'}</span>
+      </summary>
+      <div class="hdetail">
+        <span class="set-title">Seu caminho</span>
+        ${pathChipsHtml(m.path, m.times)}
+        ${m.solo ? '' : `<span class="set-title">Resultado da rodada${m.winnerName ? ` — vencedor: ${esc(m.winnerName)}` : ''}</span>
+        <ol class="hrank">${m.ranking.map(r => `<li class="${r.me ? 'me' : ''}">${esc(r.name)}${r.me ? ' (você)' : ''} — ${r.clicks} cliques ${r.status === 'finished' ? '· ' + fmtTime(r.time) : '· ' + (statusTxt[r.status] || r.status)}</li>`).join('')}</ol>`}
+      </div>
+    </details>`;
+  }).join('');
+}
+
+function initHistoryControls() {
+  document.querySelectorAll('.open-history').forEach(b => { b.onclick = openHistory; });
+  $('hist-filter').addEventListener('click', e => {
+    const b = e.target.closest('button[data-f]');
+    if (!b) return;
+    histFilter = b.dataset.f;
+    renderHistory();
+  });
+  $('btn-hist-clear').onclick = () => {
+    if (!confirm('Apagar todo o histórico de partidas deste navegador?')) return;
+    store.clearMatches();
+    renderHistory();
+    refreshHomeStats();
+  };
+}
+
 // ---------------------------------------------------------------- início
 function init() {
   initHome();
   initLobbyControls();
   initGameControls();
   initResultsControls();
+  initHistoryControls();
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => overlay(b.dataset.close, false); });
   $('alert-ok').onclick = () => overlay('overlay-alert', false);
   window.addEventListener('beforeunload', e => {

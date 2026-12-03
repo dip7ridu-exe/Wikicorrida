@@ -88,15 +88,15 @@ const LIST = {
 export const DIFFICULTY = {
   facil: {
     label: 'Fácil', emoji: '🟢', time: 600, back: true,
-    desc: 'Dois artigos famosos do tema escolhido. 10 minutos. Pode voltar.'
+    desc: 'Dois artigos famosos do tema escolhido. Pode voltar. Tempo sugerido: 10 min.'
   },
   medio: {
     label: 'Médio', emoji: '🟡', time: 420, back: true,
-    desc: 'Começa num artigo famoso, mas o objetivo é sorteado de toda a Wikipédia. 7 minutos.'
+    desc: 'Começa num artigo famoso, mas o objetivo é sorteado de toda a Wikipédia. Pode voltar. Tempo sugerido: 7 min.'
   },
   dificil: {
     label: 'Difícil', emoji: '🔴', time: 300, back: false,
-    desc: 'Início e objetivo totalmente aleatórios. 5 minutos. Sem botão de voltar.'
+    desc: 'Início e objetivo totalmente aleatórios. Sem botão de voltar. Tempo sugerido: 5 min.'
   }
 };
 

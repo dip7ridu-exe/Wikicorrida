@@ -38,13 +38,16 @@
       <p id="home-msg" class="msg"></p>
     </div>
 
+    <button class="btn btn-ghost btn-big open-history home-history">📊 Meu histórico <span id="home-stats" class="muted-inline"></span></button>
+
     <div class="how card">
       <h3>Como jogar</h3>
       <ol>
         <li>Crie uma sala e mande o código ou o link para os amigos (2 a 10 jogadores).</li>
-        <li>O anfitrião escolhe a dificuldade e os temas — ou deixa o jogo sortear.</li>
+        <li>O anfitrião escolhe a dificuldade, o tempo e os temas — ou deixa o jogo sortear.</li>
         <li>Todos começam no mesmo artigo. Clique só nos links azuis do texto.</li>
         <li>Chegou no artigo objetivo? Pronto! Vence quem usou <b>menos cliques</b> (empate: quem foi mais rápido).</li>
+        <li>Depois de chegar, toque num jogador do placar para <b>assistir a tela dele</b> ao vivo.</li>
       </ol>
     </div>
   </div>
@@ -62,10 +65,13 @@
   </header>
 
   <div class="lobby-grid">
-    <div class="card">
-      <h3>Jogadores <span id="lobby-count" class="pill">0/10</span></h3>
-      <ul id="lobby-players" class="player-list"></ul>
-      <p class="hint" id="lobby-wait">Esperando o anfitrião começar…</p>
+    <div class="lobby-left">
+      <div class="card">
+        <h3>Jogadores <span id="lobby-count" class="pill">0/10</span></h3>
+        <ul id="lobby-players" class="player-list"></ul>
+        <p class="hint" id="lobby-wait">Esperando o anfitrião começar…</p>
+      </div>
+      <button class="btn btn-ghost btn-big open-history">📊 Meu histórico</button>
     </div>
 
     <div class="card settings">
@@ -75,6 +81,23 @@
         <span class="set-title">Dificuldade</span>
         <div id="diff-options" class="seg seg-3"></div>
         <p id="diff-desc" class="hint"></p>
+      </div>
+
+      <div class="set-block">
+        <span class="set-title">Tempo</span>
+        <div class="seg seg-2" id="time-mode">
+          <button data-tm="limit">⏱️ Com limite</button>
+          <button data-tm="free">♾️ Sem limite</button>
+        </div>
+        <div id="time-limit-box">
+          <div id="time-chips" class="chips"></div>
+          <label class="time-custom">
+            <span>Ou digite:</span>
+            <input id="in-time" type="number" min="0.5" max="180" step="0.5" inputmode="decimal">
+            <span>minutos</span>
+          </label>
+        </div>
+        <p id="time-desc" class="hint"></p>
       </div>
 
       <div class="set-block">
@@ -144,12 +167,14 @@
       <span id="my-clicks" class="stat-value">0</span>
     </div>
     <div class="stat">
-      <span class="label">Tempo</span>
+      <span class="label" id="timer-label">Tempo</span>
       <span id="timer" class="stat-value">--:--</span>
     </div>
     <div class="bar-actions">
-      <button id="btn-back" class="btn btn-ghost" title="Voltar ao artigo anterior (conta como clique)">↩ Voltar</button>
-      <button id="btn-giveup" class="btn btn-ghost danger">🏳️ Desistir</button>
+      <button id="btn-back" class="btn btn-ghost" title="Voltar ao artigo anterior (conta como clique)">↩<span class="lbl"> Voltar</span></button>
+      <button id="btn-giveup" class="btn btn-ghost danger" title="Desistir">🏳️<span class="lbl"> Desistir</span></button>
+      <button id="btn-path" class="btn btn-ghost" title="Ver o caminho">📜<span class="lbl"> Caminho</span></button>
+      <button id="btn-dark" class="btn btn-ghost" title="Modo escuro da Wikipédia">🌙</button>
       <button id="btn-players" class="btn btn-ghost only-mobile">👥 <span id="players-badge">0</span></button>
     </div>
   </header>
@@ -157,11 +182,11 @@
   <div id="path-bar" class="path-bar"></div>
 
   <div class="game-grid">
-    <main class="article-wrap">
+    <main class="article-wrap" id="article-wrap">
+      <div id="watch-bar" class="watch-bar hidden"></div>
       <div id="article-loading" class="article-loading hidden"><div class="spinner"></div></div>
       <h1 id="article-title" class="article-title"></h1>
       <div id="article" class="article"></div>
-      <div id="spectate-box" class="spectate hidden"></div>
     </main>
 
     <aside id="side" class="side">
@@ -169,6 +194,7 @@
         <h3>Placar ao vivo</h3>
         <button id="btn-close-side" class="btn btn-ghost only-mobile">✕</button>
       </div>
+      <p id="watch-hint" class="hint hidden">👀 Toque num jogador para assistir a tela dele.</p>
       <ul id="live-players" class="live-list"></ul>
       <div id="feed" class="feed"></div>
       <button id="btn-end-round" class="btn btn-ghost danger small hidden">Encerrar partida (anfitrião)</button>
@@ -187,6 +213,7 @@
       <button id="btn-again" class="btn btn-primary btn-big host-only">🔁 Jogar de novo</button>
       <button id="btn-to-lobby" class="btn btn-secondary btn-big host-only">⚙️ Mudar configurações</button>
       <p class="hint not-host">Esperando o anfitrião iniciar a próxima partida…</p>
+      <button class="btn btn-ghost open-history">📊 Meu histórico</button>
       <button id="btn-leave-results" class="btn btn-ghost">Sair da sala</button>
     </div>
   </div>
@@ -221,13 +248,23 @@
   </div>
 </div>
 
+<div id="overlay-path" class="overlay hidden">
+  <div class="countdown-card path-card">
+    <h2 id="path-modal-title">📜 Seu caminho</h2>
+    <p id="path-modal-sub" class="hint"></p>
+    <ol id="path-modal-list" class="path-steps"></ol>
+    <button class="btn btn-primary" data-close="overlay-path">Fechar</button>
+  </div>
+</div>
+
 <div id="overlay-win" class="overlay hidden">
   <div class="countdown-card win">
     <div class="big-emoji">🎉</div>
     <h2>Você chegou!</h2>
     <p id="win-text"></p>
-    <p class="hint">Agora você pode acompanhar os outros jogadores no placar.</p>
-    <button class="btn btn-primary" data-close="overlay-win">Acompanhar</button>
+    <p class="hint">Agora você pode assistir a tela de quem ainda está jogando.</p>
+    <button id="btn-win-watch" class="btn btn-primary">👀 Assistir os outros</button>
+    <button class="btn btn-ghost" data-close="overlay-win">Ficar aqui</button>
   </div>
 </div>
 
@@ -235,6 +272,25 @@
   <div class="countdown-card">
     <div class="spinner"></div>
     <p>Sorteando os artigos…</p>
+  </div>
+</div>
+
+<div id="overlay-history" class="overlay overlay-full hidden">
+  <div class="history-panel">
+    <header class="history-head">
+      <h2>📊 Meu histórico</h2>
+      <button class="btn btn-ghost" data-close="overlay-history">✕ Fechar</button>
+    </header>
+    <p class="hint">Salvo só neste navegador. Se limpar os dados do navegador, o histórico some.</p>
+    <div id="hist-stats" class="stats-grid"></div>
+    <div class="hist-filter seg seg-4" id="hist-filter">
+      <button data-f="all" class="on">Todas</button>
+      <button data-f="win">Vitórias</button>
+      <button data-f="loss">Derrotas</button>
+      <button data-f="training">Treinos</button>
+    </div>
+    <div id="hist-list" class="hist-list"></div>
+    <button id="btn-hist-clear" class="btn btn-ghost danger small">🗑️ Apagar histórico</button>
   </div>
 </div>
 
