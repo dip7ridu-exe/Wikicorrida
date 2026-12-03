@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>WikiCorrida — corrida de cliques na Wikipédia</title>
+  <meta name="description" content="Crie uma sala, chame os amigos e vença quem chegar ao artigo da Wikipédia com menos cliques.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏁</text></svg>">
+  <link rel="stylesheet" href="css/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+
+<!-- ================= INÍCIO ================= -->
+<section id="screen-home" class="screen active">
+  <div class="home-wrap">
+    <div class="logo">
+      <span class="logo-w">W</span><span>iki</span><span class="logo-c">Corrida</span>
+    </div>
+    <p class="tagline">Comece num artigo da Wikipédia e chegue no objetivo usando só os links.<br>
+      Quem chegar com <b>menos cliques</b> vence.</p>
+
+    <div class="card home-card">
+      <label class="field">
+        <span>Seu apelido</span>
+        <input id="in-name" maxlength="18" placeholder="Ex.: Lucas" autocomplete="nickname">
+      </label>
+
+      <button id="btn-create" class="btn btn-primary btn-big">🏁 Criar sala</button>
+
+      <div class="divider"><span>ou entre numa sala</span></div>
+
+      <div class="join-row">
+        <input id="in-code" maxlength="8" placeholder="CÓDIGO" autocomplete="off" spellcheck="false">
+        <button id="btn-join" class="btn btn-secondary">Entrar</button>
+      </div>
+      <p id="home-msg" class="msg"></p>
+    </div>
+
+    <div class="how card">
+      <h3>Como jogar</h3>
+      <ol>
+        <li>Crie uma sala e mande o código ou o link para os amigos (2 a 10 jogadores).</li>
+        <li>O anfitrião escolhe a dificuldade e os temas — ou deixa o jogo sortear.</li>
+        <li>Todos começam no mesmo artigo. Clique só nos links azuis do texto.</li>
+        <li>Chegou no artigo objetivo? Pronto! Vence quem usou <b>menos cliques</b> (empate: quem foi mais rápido).</li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SALA (LOBBY) ================= -->
+<section id="screen-lobby" class="screen">
+  <header class="topbar">
+    <button id="btn-leave-lobby" class="btn btn-ghost">← Sair</button>
+    <div class="room-code-box">
+      <span class="label">Sala</span>
+      <span id="lobby-code" class="room-code">-----</span>
+    </div>
+    <button id="btn-copy" class="btn btn-ghost">🔗 Copiar link</button>
+  </header>
+
+  <div class="lobby-grid">
+    <div class="card">
+      <h3>Jogadores <span id="lobby-count" class="pill">0/10</span></h3>
+      <ul id="lobby-players" class="player-list"></ul>
+      <p class="hint" id="lobby-wait">Esperando o anfitrião começar…</p>
+    </div>
+
+    <div class="card settings">
+      <h3>Configurações da partida <span id="settings-lock" class="pill muted">só o anfitrião altera</span></h3>
+
+      <div class="set-block">
+        <span class="set-title">Dificuldade</span>
+        <div id="diff-options" class="seg seg-3"></div>
+        <p id="diff-desc" class="hint"></p>
+      </div>
+
+      <div class="set-block">
+        <span class="set-title">Temas</span>
+        <div class="seg seg-2" id="mode-options">
+          <button data-mode="random">🎲 Sortear</button>
+          <button data-mode="custom">✍️ Escolher</button>
+        </div>
+
+        <div id="mode-random" class="mode-panel">
+          <label class="field">
+            <span>Tema dos artigos famosos</span>
+            <select id="sel-category"></select>
+          </label>
+        </div>
+
+        <div id="mode-custom" class="mode-panel hidden">
+          <label class="field">
+            <span>Artigo de início</span>
+            <div class="input-dice">
+              <input id="in-start" list="dl-start" placeholder="Ex.: Grand Theft Auto VI" autocomplete="off">
+              <button class="btn btn-ghost dice" data-dice="start" title="Sortear">🎲</button>
+            </div>
+            <datalist id="dl-start"></datalist>
+          </label>
+          <label class="field">
+            <span>Artigo objetivo</span>
+            <div class="input-dice">
+              <input id="in-target" list="dl-target" placeholder="Ex.: Blackpink" autocomplete="off">
+              <button class="btn btn-ghost dice" data-dice="target" title="Sortear">🎲</button>
+            </div>
+            <datalist id="dl-target"></datalist>
+          </label>
+          <p class="hint">Deixe um campo vazio para o jogo sortear esse artigo.</p>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <label class="field">
+          <span>Wikipédia em</span>
+          <select id="sel-lang">
+            <option value="pt">🇧🇷 Português</option>
+            <option value="en">🇺🇸 Inglês</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Máx. de jogadores</span>
+          <select id="sel-max"></select>
+        </label>
+      </div>
+
+      <p id="lobby-error" class="msg error"></p>
+      <button id="btn-start" class="btn btn-primary btn-big">▶ Começar partida</button>
+    </div>
+  </div>
+</section>
+
+<!-- ================= PARTIDA ================= -->
+<section id="screen-game" class="screen">
+  <header class="game-bar">
+    <div class="goal" id="goal-box" title="Ver objetivo">
+      <span class="label">🎯 Objetivo</span>
+      <span id="goal-title" class="goal-title">—</span>
+    </div>
+    <div class="stat">
+      <span class="label">Cliques</span>
+      <span id="my-clicks" class="stat-value">0</span>
+    </div>
+    <div class="stat">
+      <span class="label">Tempo</span>
+      <span id="timer" class="stat-value">--:--</span>
+    </div>
+    <div class="bar-actions">
+      <button id="btn-back" class="btn btn-ghost" title="Voltar ao artigo anterior (conta como clique)">↩ Voltar</button>
+      <button id="btn-giveup" class="btn btn-ghost danger">🏳️ Desistir</button>
+      <button id="btn-players" class="btn btn-ghost only-mobile">👥 <span id="players-badge">0</span></button>
+    </div>
+  </header>
+
+  <div id="path-bar" class="path-bar"></div>
+
+  <div class="game-grid">
+    <main class="article-wrap">
+      <div id="article-loading" class="article-loading hidden"><div class="spinner"></div></div>
+      <h1 id="article-title" class="article-title"></h1>
+      <div id="article" class="article"></div>
+      <div id="spectate-box" class="spectate hidden"></div>
+    </main>
+
+    <aside id="side" class="side">
+      <div class="side-head">
+        <h3>Placar ao vivo</h3>
+        <button id="btn-close-side" class="btn btn-ghost only-mobile">✕</button>
+      </div>
+      <ul id="live-players" class="live-list"></ul>
+      <div id="feed" class="feed"></div>
+      <button id="btn-end-round" class="btn btn-ghost danger small hidden">Encerrar partida (anfitrião)</button>
+    </aside>
+  </div>
+</section>
+
+<!-- ================= RESULTADO ================= -->
+<section id="screen-results" class="screen">
+  <div class="results-wrap">
+    <h1 id="res-title" class="res-title">🏆 Resultado</h1>
+    <p id="res-route" class="res-route"></p>
+    <div id="res-podium" class="podium"></div>
+    <div id="res-list" class="res-list"></div>
+    <div class="res-actions">
+      <button id="btn-again" class="btn btn-primary btn-big host-only">🔁 Jogar de novo</button>
+      <button id="btn-to-lobby" class="btn btn-secondary btn-big host-only">⚙️ Mudar configurações</button>
+      <p class="hint not-host">Esperando o anfitrião iniciar a próxima partida…</p>
+      <button id="btn-leave-results" class="btn btn-ghost">Sair da sala</button>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SOBREPOSIÇÕES ================= -->
+<div id="overlay-countdown" class="overlay hidden">
+  <div class="countdown-card">
+    <div class="route">
+      <div class="route-item">
+        <span class="label">Você começa em</span>
+        <b id="cd-start">—</b>
+      </div>
+      <div class="route-arrow">➜</div>
+      <div class="route-item target">
+        <span class="label">E precisa chegar em</span>
+        <b id="cd-target">—</b>
+      </div>
+    </div>
+    <div id="cd-target-info" class="target-info"></div>
+    <div id="cd-number" class="cd-number">3</div>
+    <p id="cd-rules" class="hint"></p>
+  </div>
+</div>
+
+<div id="overlay-goal" class="overlay hidden">
+  <div class="countdown-card">
+    <span class="label">🎯 Seu objetivo</span>
+    <h2 id="goal-modal-title"></h2>
+    <div id="goal-modal-info" class="target-info"></div>
+    <button class="btn btn-primary" data-close="overlay-goal">Voltar ao jogo</button>
+  </div>
+</div>
+
+<div id="overlay-win" class="overlay hidden">
+  <div class="countdown-card win">
+    <div class="big-emoji">🎉</div>
+    <h2>Você chegou!</h2>
+    <p id="win-text"></p>
+    <p class="hint">Agora você pode acompanhar os outros jogadores no placar.</p>
+    <button class="btn btn-primary" data-close="overlay-win">Acompanhar</button>
+  </div>
+</div>
+
+<div id="overlay-prep" class="overlay hidden">
+  <div class="countdown-card">
+    <div class="spinner"></div>
+    <p>Sorteando os artigos…</p>
+  </div>
+</div>
+
+<div id="overlay-alert" class="overlay hidden">
+  <div class="countdown-card">
+    <h2 id="alert-title">Aviso</h2>
+    <p id="alert-text"></p>
+    <button id="alert-ok" class="btn btn-primary">OK</button>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+</body>
+</html>
